@@ -1,0 +1,127 @@
+name: Compare larger TPR files on both revisions
+on:
+  push:
+    branches: ['verify/large-tpr-control-6969759']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 69697598b284fd238e235aa6998f5d0a8a6cedcb
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build parent reader and candidate in Release mode
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = "69697598b284fd238e235aa6998f5d0a8a6cedcb"
+          test "$(git rev-parse HEAD^)" = "7c2403d97ca91b506c568e62395c167b227478e0"
+          git diff --name-only HEAD^ HEAD
+          c++ --version
+          cat > measure.cpp <<'CPP'
+          #include "chemfiles.hpp"
+          #include <chrono>
+          #include <iostream>
+          #include <string>
+          int main(int argc, char** argv) {
+              if (argc != 3) return 1;
+              const int repeats = std::stoi(argv[2]);
+              if (repeats == 0) {
+                  auto file = chemfiles::Trajectory(argv[1]);
+                  for (int pass = 0; pass < 2; ++pass) {
+                      const auto f = file.read_at(0);
+                      const auto& top = f.topology();
+                      const auto& bonds = top.bonds();
+                      const auto& orders = top.bond_orders();
+                      if (bonds.size()!=orders.size()) return 2;
+                      std::cout << "FRAME " << f.size() << " " << top.residues().size() << " " << bonds.size() << "\n";
+                      std::cout.precision(17);
+                      for (size_t i = 0; i < f.size(); ++i) {
+                          const auto& a = f[i];
+                          std::cout << "A " << a.name().size() << ":" << a.name() << " " << a.type().size() << ":" << a.type() << " " << a.mass() << " " << a.charge();
+                          for (size_t j=0;j<3;++j) std::cout << " " << f.positions()[i][j];
+                          std::cout << "\n";
+                      }
+                      for (const auto& r: top.residues()) {
+                          std::cout << "R " << r.name().size() << ":" << r.name();
+                          if (r.id()) std::cout << ":" << *r.id();
+                          for (const auto i: r) std::cout << " " << i;
+                          std::cout << "\n";
+                      }
+                      for (size_t i = 0; i < bonds.size(); ++i) {
+                          std::cout << "B " << bonds[i][0] << " " << bonds[i][1] << " " << static_cast<int>(orders[i]) << "\n";
+                      }
+                  }
+                  return 0;
+              }
+              size_t total = 0;
+              const auto start = std::chrono::steady_clock::now();
+              for (int i = 0; i < repeats; ++i) {
+                  auto f = chemfiles::Trajectory(argv[1]).read();
+                  total += f.size();
+              }
+              const auto end = std::chrono::steady_clock::now();
+              if (total == 0) return 1;
+              std::cout << std::chrono::duration<double,std::micro>(end - start).count()/repeats << "\n";
+          }
+          CPP
+          printf '\nadd_executable(measure measure.cpp)\ntarget_link_libraries(measure PRIVATE chemfiles)\n' >> CMakeLists.txt
+          git show HEAD^:src/formats/TPR.cpp > src/formats/TPR.cpp
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHFL_BUILD_TESTS=ON
+          cmake --build build --target measure --parallel 4
+          cp build/measure before
+          git show HEAD:src/formats/TPR.cpp > src/formats/TPR.cpp
+          git diff --exit-code HEAD -- src tests include
+          cmake --build build --target measure --parallel 4
+          cp build/measure after
+      - name: Check repeated reads and measure large TPR fixtures from MDAnalysis
+        run: |
+          lscpu | grep "Model name"
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import subprocess, statistics
+          url='https://raw.githubusercontent.com/MDAnalysis/mdanalysis/d965de9254568acf4640c3332b9c103eb7a7a49a/testsuite/MDAnalysisTests/data/'
+          fixtures={'281_small.tpr':306080,'tprs/2lyz_gmx_2025_0.tpr':515496,'tprs/2lyz_gmx_2020_double.tpr':612032,'tprs/drew_gmx_4.5.5.double.tpr':1365268,'adk_oplsaa.tpr':2096316}
+          def run(exe, path, count):
+              return subprocess.check_output(['./'+exe,str(path),str(count)],timeout=90)
+          failed=[]
+          for source,size in fixtures.items():
+              name=Path(source).name
+              subprocess.run(['curl','-fsSL','--retry','3',url+source,'-o',name],check=True)
+              assert Path(name).stat().st_size==size
+              outputs={}
+              for exe in ('before','after'):
+                  try:
+                      outputs[exe]=run(exe,name,0)
+                  except subprocess.CalledProcessError as e:
+                      print('READ_ERROR',name,exe,e.returncode)
+              if len(outputs)!=2:
+                  failed.append(name)
+                  continue
+              orig=outputs['before']
+              assert orig==outputs['after'],name
+              _,a,b=orig.split(b'FRAME ')
+              assert a==b
+              lines=a.splitlines()
+              n,r,m=map(int,lines[0].split())
+              assert len(lines)==1+n+r+m
+              print('INPUT',name,n,r,m,'atom/residue/bond counts for both readers')
+              assert (m==0)==(name=='281_small.tpr'),(name,m)
+              assert n and sum(t.startswith(b'A ') for t in lines)==n
+              assert sum(t.startswith(b'R ') for t in lines)==r
+              bonds=[tuple(map(int,t.split()[1:3])) for t in lines if t.startswith(b'B ')]
+              assert len(set(bonds))==len(bonds)==m and all(0<=i<j<n for i,j in bonds)
+              print('CONTROL',name,'identical records, atom/residue/bond counts',n,r,m)
+              times={'before':[],'after':[]}
+              for k in range(14):
+                  for exe in (list(times) if k%2==0 else list(times)[::-1]):
+                      value=float(run(exe,name,3))/1000
+                      if k>=2:times[exe].append(value)
+              old,new=map(statistics.median,times.values())
+              print('RESULT',name,'median ms per open/read/close',old,new,'ratio',round(old/new,3),'wins',sum(a>b for a,b in zip(*times.values())))
+              print('SAMPLES',name,times)
+          assert not failed,failed
+          PY
