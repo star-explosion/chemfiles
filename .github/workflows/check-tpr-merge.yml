@@ -1,0 +1,74 @@
+name: Verify TPR merge in Debug and build the manual
+on:
+  push:
+    branches: ['verify/merged-tpr-43912e4']
+permissions:
+  contents: read
+jobs:
+  debug:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 69697598b284fd238e235aa6998f5d0a8a6cedcb
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify both parents of the proposed merge
+        run: |
+          git fetch --no-tags --depth=2 https://github.com/chemfiles/chemfiles.git refs/pull/568/merge
+          test "$(git rev-parse FETCH_HEAD)" = 43912e40257652d9465034b7bad372a6f6f98903
+          git checkout --detach FETCH_HEAD
+          git log -1 --format="MERGE %H %P"
+          test "$(git rev-parse HEAD^1)" = 7c2403d97ca91b506c568e62395c167b227478e0
+          test "$(git rev-parse HEAD^2)" = 69697598b284fd238e235aa6998f5d0a8a6cedcb
+          git diff --exit-code HEAD^2 HEAD
+          git diff --check HEAD^1 HEAD
+      - name: Prepare GCC 14 and Valgrind
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-14 g++-14 valgrind
+      - name: Build the shared library and tests
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DBUILD_SHARED_LIBS=ON -DCHFL_BUILD_TESTS=ON
+          cmake --build build --config Debug --parallel 4
+      - name: Run all Debug tests
+        run: ctest --test-dir build --output-on-failure --build-config Debug --parallel 2 --no-tests=error
+      - name: Check exported symbols
+        run: ./scripts/ci/check-exported-symbols.py build/libchemfiles.so
+      - name: Repeat TPR tests with Valgrind
+        run: |
+          cmake -S . -B build -DCHFL_TESTS_USE_VALGRIND=ON
+          ctest --test-dir build --build-config Debug --no-tests=error -R '[tT][pP][rR]' -V
+  documentation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 69697598b284fd238e235aa6998f5d0a8a6cedcb
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify both parents of the proposed merge
+        run: |
+          git fetch --no-tags --depth=2 https://github.com/chemfiles/chemfiles.git refs/pull/568/merge
+          test "$(git rev-parse FETCH_HEAD)" = 43912e40257652d9465034b7bad372a6f6f98903
+          git checkout --detach FETCH_HEAD
+          git log -1 --format="MERGE %H %P"
+          test "$(git rev-parse HEAD^1)" = 7c2403d97ca91b506c568e62395c167b227478e0
+          test "$(git rev-parse HEAD^2)" = 69697598b284fd238e235aa6998f5d0a8a6cedcb
+          git diff --exit-code HEAD^2 HEAD
+          git diff --check HEAD^1 HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install documentation dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y doxygen
+          python -m pip install -r doc/requirements.txt
+      - name: Build and verify the HTML manual
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCHFL_BUILD_DOCUMENTATION=ON
+          cmake --build build --config Debug --parallel 2 --target doc_html
+          test -s build/doc/html/index.html
