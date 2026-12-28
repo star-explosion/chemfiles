@@ -1,0 +1,130 @@
+name: Verify disk and memory TPR connectivity on the combined reader
+on:
+  push:
+    branches: ['verify/tpr-buffer-6969759-e973cdc']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 69697598b284fd238e235aa6998f5d0a8a6cedcb
+          fetch-depth: 120
+          persist-credentials: false
+      - name: Verify both integration orders and the TPR change
+        run: |
+          set -eu
+          export GIT_AUTHOR_NAME=check GIT_COMMITTER_NAME=check GIT_AUTHOR_EMAIL=check@example.invalid GIT_COMMITTER_EMAIL=check@example.invalid
+          git fetch --no-tags --depth=120 https://github.com/chemfiles/chemfiles.git refs/pull/560/head:refs/check/560
+          tip=$(git rev-parse HEAD)
+          base=$(git rev-parse HEAD^)
+          peer=$(git rev-parse refs/check/560)
+          test "$tip" = 69697598b284fd238e235aa6998f5d0a8a6cedcb
+          test "$base" = 7c2403d97ca91b506c568e62395c167b227478e0
+          test "$peer" = e973cdcc27f7f1366d1448e0992385d865fac548
+          control=$(git commit-tree "$(git merge-tree --write-tree "$base" "$peer")" -p "$base" -p "$peer" -m 'Base plus memory reader')
+          first=$(git merge-tree --write-tree "$tip" "$peer")
+          second=$(git merge-tree --write-tree "$control" "$tip")
+          test "$first" = "$second"
+          git checkout --detach "$(git commit-tree "$first" -p "$control" -p "$tip" -m 'Combined reader')"
+          git diff --check HEAD^ HEAD
+          git diff -U0 "$base" "$tip" | grep -E '^[+-]' > original.diff
+          git diff -U0 HEAD^ HEAD | grep -E '^[+-]' > joint.diff
+          diff -u original.diff joint.diff
+          echo "MATCH $first $second both orders and identical added/removed lines"
+          git diff --stat HEAD^ HEAD
+      - name: Build both revisions in Release mode
+        run: |
+          set -eu
+          c++ --version
+          cat > compare_tpr.cpp <<'CPP'
+          #include "chemfiles.hpp"
+          #include <chrono>
+          #include <fstream>
+          #include <iostream>
+          #include <iterator>
+          #include <string>
+          #include <vector>
+          using chemfiles::Trajectory;
+          int main(int argc, char** argv) {
+              if (argc != 4) return 1;
+              const bool buffer = std::string(argv[2]) == "memory";
+              const int repeats = std::stoi(argv[3]);
+              std::ifstream in(argv[1], std::ios::binary);
+              std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+              if (bytes.empty()) return 2;
+              const auto open = [&]() {
+                  if (buffer) return Trajectory::memory_reader(bytes.data(),bytes.size(),"TPR");
+                  return Trajectory(argv[1]);
+              };
+              if (repeats == 0) {
+                  auto input = open();
+                  for (int k = 0; k < 3; ++k) {
+                      auto frame = input.read_at(0);
+                      std::cout << "frame " << frame.size() << " " << frame.topology().residues().size() << "\n";
+                      for (const auto& b : frame.topology().bonds()) std::cout << b[0] << " " << b[1] << "\n";
+                  }
+                  return 0;
+              }
+              size_t bonds = 0;
+              const auto start = std::chrono::steady_clock::now();
+              for (int i=0; i < repeats; ++i) {
+                  auto frame = open().read();
+                  bonds += frame.topology().bonds().size();
+              }
+              auto elapsed = std::chrono::steady_clock::now() - start;
+              std::cout << std::chrono::duration<double,std::micro>(elapsed).count()/repeats << " " << bonds << "\n";
+          }
+          CPP
+          printf '\nadd_executable(compare_tpr compare_tpr.cpp)\ntarget_link_libraries(compare_tpr PRIVATE chemfiles)\n' >> CMakeLists.txt
+          git show HEAD^:src/formats/TPR.cpp > src/formats/TPR.cpp
+          git diff --exit-code HEAD^ -- src include
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHFL_BUILD_TESTS=ON -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --target compare_tpr --parallel 4
+          cp build/compare_tpr control
+          git show HEAD:src/formats/TPR.cpp > src/formats/TPR.cpp
+          git diff --exit-code HEAD -- src include tests
+          cmake --build build --target compare_tpr --parallel 4
+          cp build/compare_tpr candidate
+      - name: Compare all repeated reads and measure buffer reads
+        run: |
+          set -eu
+          python3 -u - <<'PY'
+          import subprocess, itertools, statistics
+          from pathlib import Path
+          files=sorted(Path('build/tests/data/tpr').glob('*.tpr'))
+          assert len(files)==26
+          def run(exe,mode,n):
+              return subprocess.check_output(['./'+exe,str(path),mode,str(n)],text=True)
+          water={(i,i+k) for i in [284,287,290] for k in [1,2]}
+          for path in files:
+              reference=None
+              for exe,mode in itertools.product(['control','candidate'],['disk','memory']):
+                  chunks=run(exe,mode,0).split('frame ')
+                  assert len(chunks)==4 and chunks[0]==''
+                  if reference is None:reference=chunks[1]
+                  assert [reference]*3==chunks[1:],(exe,mode,path)
+              count,residues=map(int,reference.splitlines()[0].split())
+              bonds=[tuple(map(int,l.split()))for l in reference.splitlines()[1:]]
+              assert count==293 and residues>0 and len(set(bonds))==len(bonds)
+              assert {b for b in bonds if max(b)>=284}==water
+              print('FRAME',path.name,count,residues,len(bonds))
+              if path.name not in ['gmx_v2025_s.tpr','gmx_v2025_d.tpr','gmx_v4.6_s.tpr','gmx_v4.6_d.tpr']:continue
+              samples=[[],[]]
+              for i in range(13):
+                  for j in ([0,1] if i%2 else [1,0]):
+                      us,n=run(['control','candidate'][j],'memory',100).split()
+                      assert int(n)==len(bonds)*100
+                      if i:samples[j].append(float(us))
+              a,b=map(statistics.median,samples)
+              print('RESULT memory',path.name,'before_us',a,'after_us',b,'speedup',round(a/b,2),'wins',sum(x>y for x,y in zip(*samples)))
+          print('MATCH 26 fixtures x 2 revisions x 2 inputs x 3 read_at calls, complete ordered bonds and water offsets')
+          PY
+      - name: Run combined suite
+        run: |
+          set -eu
+          cmake --build build --parallel 4
+          ctest --test-dir build --parallel 4 --output-on-failure --no-tests=error
